@@ -37,6 +37,7 @@ function aesEncrypt(plaintext) {
     const padding = blockSize - (Buffer.byteLength(plaintext) % blockSize);
     const padded = Buffer.concat([Buffer.from(plaintext), Buffer.alloc(padding, padding)]);
     const cipher = crypto.createCipheriv('aes-256-cbc', Buffer.from(HASH_KEY), Buffer.from(HASH_IV));
+    cipher.setAutoPadding(false);
     return Buffer.concat([cipher.update(padded), cipher.final()]).toString('hex');
 }
 

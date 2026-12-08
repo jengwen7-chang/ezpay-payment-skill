@@ -47,34 +47,16 @@ jobs:
           print('Python encryption test passed')
           PYEOF
 
+      - name: Python test vectors verification
+        run: python3 test-vectors/verify.py
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Node.js encryption test
-        run: |
-          node << 'NODEOF'
-          const crypto = require('crypto');
-          const HASH_KEY = '529D00B2F60F4A829CB扣款機制NotifyURL';
-          const HASH_IV  = 'vZ6R0l5GqYfi5K8x';
-          const plaintext = 'TimeStamp=1700000000&MerchantID=MS3238228&Version=1.0&MerchantOrderNo=TEST001&Amt=1000&ItemDesc=test';
-
-          const blockSize = 32;
-          const padding = blockSize - (Buffer.byteLength(plaintext) % blockSize);
-          const padded = Buffer.concat([Buffer.from(plaintext), Buffer.alloc(padding, padding)]);
-          const cipher = crypto.createCipheriv('aes-256-cbc', Buffer.from(HASH_KEY), Buffer.from(HASH_IV));
-          const encrypted = Buffer.concat([cipher.update(padded), cipher.final()]).toString('hex');
-
-          const shaStr = 'HashKey=' + HASH_KEY + '&' + encrypted + '&HashIV=' + HASH_IV;
-          const shaResult = crypto.createHash('sha256').update(shaStr).digest('hex').toUpperCase();
-
-          console.log('AES hex: ' + encrypted.substring(0, 32) + '...');
-          console.log('SHA256:  ' + shaResult);
-          if (encrypted.length === 0) throw new Error('AES output is empty');
-          if (shaResult.length !== 64) throw new Error('SHA256 output is not 64 chars');
-          console.log('Node.js encryption test passed');
-          NODEOF
+      - name: Node.js test vectors verification
+        run: node test-vectors/verify-node.js
 
   lint-docs:
     runs-on: ubuntu-latest
@@ -83,7 +65,10 @@ jobs:
 
       - name: Check required files exist
         run: |
-          for f in SKILL.md guides/00-onboarding.md guides/01-encryption-deepdive.md guides/05-webhook-idempotency.md guides/06-test-dashboard.md; do
+          sh scripts/validate-internal-links.sh
+          sh scripts/validate-vectors-presence.sh
+          sh scripts/validate-version-sync.sh
+          for f in SKILL.md guides/00-onboarding.md guides/01-encryption-deepdive.md guides/05-webhook-idempotency.md guides/06-test-dashboard.md guides/08-ewallet-twqr-api.md guides/09-cross-border-physical-api.md; do
             if [ ! -f "$f" ]; then
               echo "Missing required file: $f"
               exit 1

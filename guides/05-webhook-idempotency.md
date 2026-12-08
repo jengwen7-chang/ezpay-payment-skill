@@ -1,201 +1,145 @@
-# Webhook 冪等性（Idempotency）
+# Webhook 冪等性（Idempotency）與三種通知格式
 
-> ⚠️ **上線前必讀！** ezPay 可能對同一筆訂單發送多次 webhook（網路問題、ezPay 重試機制）。如果沒有防重送機制，同一筆訂單會被處理兩次。
+> ⚠️ **上線前必讀！** ezPay 可能對同一筆訂單發送多次背景異步通知（網路瞬斷、逾時重試）。若未實作驗章與資料庫寫入鎖冪等機制，將造成重複入帳或重複出貨。
 
-## 問題場景
+---
 
-```
-1. 用戶完成付款
-2. ezPay POST NotifyURL → 網路不穩 → 超時
-3. ezPay 重送 NotifyURL → 商戶伺服器收到兩次
-4. 商戶沒有防重複機制 → 訂單狀態更新兩次 → 資料錯亂
-```
+## 一、ezPay 三種異步通知（Notify）格式對照
 
-## 解決方案
+實作 Webhook 端點前，請先確認你串接的產品線採用哪一種入參格式：
 
-### 核心原則
+| 產品線 | `Content-Type` | 外層接收欄位 | 解密後格式 | 重送與回應規範 |
+|---|---|---|---|---|
+| **1. 新版電子錢包 / TWQR**<br>（`SPayTWQRNotify`, v1.0） | `application/x-www-form-urlencoded` | `Status`, `APIID`(`SPayTWQRNotify`), `Version`(`1.0`), `UID`, `Message`, `EncryptData`, `HashData` | **URL-encoded Query String**<br>（取 `Result[MerchantOrderNo]`, `Result[OrderStatus]==2`） | HTTP 200 純文字 `SUCCESS` |
+| **2. 跨境實體商店 O2O**<br>（`SCBOOTradeInfoNotify`, v2.0） | **`application/json`** ⚠️ | JSON 物件：`Status`, `APIID`(`SCBOOTradeInfoNotify`), `Version`(`2.0`), `UID`, `EncryptData`, `HashData` | **URL-encoded Query String**<br>（取 `Result[MerchantOrderNo]`, `Result[OrderStatus]==2`） | **HTTP Status = 200** 即視為成功；非 200 將**重送至多 3 次**後停止 |
+| **3. 傳統 MPG / 跨境網路**<br>（`NotifyURL`, v1.0） | `application/x-www-form-urlencoded` | `Status`, `MerchantID`, `Version`, `TradeInfo`, `TradeSha` | **JSON 字串**<br>（取 `Result.MerchantOrderNo`, `Status=="SUCCESS"`） | HTTP 200 純文字 `SUCCESS` |
 
-**收到 NotifyURL → 馬上回 `SUCCESS` → 再處理業務邏輯**
+> 註：電子發票 API（`inv.ezpay.com.tw`）**沒有 Webhook**，預約開立需排程呼叫 `/Api/invoice_search` 確認狀態。
+
+---
+
+## 二、核心防重送原則
+
+1. **先驗章（Constant-time 比對 SHA256），驗章通過立即回 HTTP 200 `SUCCESS`**，避免業務邏輯耗時觸發 ezPay 重送。
+2. **以 `MerchantOrderNo`（或 `TradeNo`）建立資料庫 `UNIQUE` 索引**。
+3. **使用資料庫交易鎖定**（PostgreSQL/MySQL `SELECT ... FOR UPDATE`，或 SQLite `BEGIN IMMEDIATE`）確保併發通知下只執行一次狀態轉移。
+4. **業務邏輯預期內的付款失敗（`Status != SUCCESS` 或 `OrderStatus == 6`）也要回 HTTP 200 `SUCCESS`**，否則 ezPay 會持續重送失敗通知。
+
+---
+
+## 三、FastAPI 實作範例（同時支援新版 TWQR 與跨境實體 O2O）
 
 ```python
-@app.post('/notify')
-async def payment_notify(request: Request, background: BackgroundTasks):
+import hashlib
+import hmac
+import urllib.parse
+import sqlite3
+from fastapi import FastAPI, Request, BackgroundTasks
+from fastapi.responses import PlainTextResponse
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
+
+app = FastAPI()
+HASH_KEY = "你的32碼HashKey"
+HASH_IV = "你的16碼HashIV"
+DB_PATH = "payments.db"
+
+def verify_and_decrypt_urlencoded(encrypt_data: str, hash_data: str) -> dict:
+    expected = hashlib.sha256(
+        f"HashKey={HASH_KEY}&{encrypt_data}&HashIV={HASH_IV}".encode("utf-8")
+    ).hexdigest().upper()
+    if not hmac.compare_digest(expected, hash_data.upper()):
+        raise ValueError("HashData 簽章不符")
+    decipher = AES.new(HASH_KEY.encode("utf-8"), AES.MODE_CBC, HASH_IV.encode("utf-8"))
+    plain = unpad(decipher.decrypt(bytes.fromhex(encrypt_data)), 32, style="pkcs7").decode("utf-8")
+    return {k: v[0] for k, v in urllib.parse.parse_qs(plain, keep_blank_values=True).items()}
+
+# 1) 新版電子錢包 / TWQR 背景通知 (application/x-www-form-urlencoded)
+@app.post("/webhooks/ezpay-twqr")
+async def twqr_notify(request: Request, background: BackgroundTasks):
     form = await request.form()
-    # 1. 立刻回應，避免 ezPay 重送
-    background.add_task(process_payment, dict(form))
-    return PlainTextResponse('SUCCESS')
-```
+    enc_data = str(form.get("EncryptData", ""))
+    hash_data = str(form.get("HashData", ""))
+    try:
+        parsed = verify_and_decrypt_urlencoded(enc_data, hash_data)
+    except Exception:
+        return PlainTextResponse("FAIL", status_code=400)
 
-### Race-safe 實作（生產環境必用）
+    background.add_task(settle_order_idempotent, parsed)
+    return PlainTextResponse("SUCCESS", status_code=200)
 
-#### SQLite（Python / FastAPI）
+# 2) 跨境實體商店 O2O 異步通知 (application/json)
+@app.post("/webhooks/ezpay-o2o")
+async def o2o_notify(request: Request, background: BackgroundTasks):
+    body = await request.json()
+    enc_data = str(body.get("EncryptData", ""))
+    hash_data = str(body.get("HashData", ""))
+    try:
+        parsed = verify_and_decrypt_urlencoded(enc_data, hash_data)
+    except Exception:
+        return PlainTextResponse("FAIL", status_code=400)
 
-```python
-from fastapi import BackgroundTasks
-import sqlite3, asyncio
+    background.add_task(settle_order_idempotent, parsed)
+    return PlainTextResponse("SUCCESS", status_code=200)  # HTTP 200 停止重送
 
-DB_PATH = 'payments.db'
+def settle_order_idempotent(parsed: dict):
+    order_no = parsed.get("Result[MerchantOrderNo]", "")
+    trade_no = parsed.get("Result[TradeNo]", "")
+    order_status = parsed.get("Result[OrderStatus]", "")
+    if not order_no:
+        return
 
-def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
-    return conn
-
-@app.post('/notify')
-async def payment_notify(request: Request, background: BackgroundTasks):
-    form = await request.form()
-    trade_info = form.get('TradeInfo', '')
-    trade_sha = form.get('TradeSha', '')
-
-    # 驗證
-    if sha256_encrypt(trade_info) != trade_sha:
-        return PlainTextResponse('FAIL')
-
-    # 解密
-    result = aes_decrypt(trade_info, HASH_KEY, HASH_IV)
-    data = json.loads(result)
-    merchant_order_no = data.get('MerchantOrderNo', '')
-
-    # 馬上回應
-    background.add_task(process_payment_safe, merchant_order_no, data)
-    return PlainTextResponse('SUCCESS')
-
-async def process_payment_safe(merchant_order_no: str, data: dict):
-    """Race-safe：使用 SQLite 的 WAL 模式 + 檢查"""
-    conn = get_db()
-    cursor = conn.cursor()
-
+    cur = conn.cursor()
     try:
-        # BEGIN IMMEDIATE = 取得寫鎖，防止 race condition
-        cursor.execute('BEGIN IMMEDIATE')
+        cur.execute("BEGIN IMMEDIATE")
+        cur.execute("SELECT status FROM orders WHERE merchant_order_no = ?", [order_no])
+        row = cur.fetchone()
+        if row and row["status"] == "PAID":
+            conn.rollback()
+            return  # 冪等跳過
 
-        # 檢查是否已處理（state = SUCCESS 表示已成功處理）
-        cursor.execute(
-            "SELECT status FROM orders WHERE merchant_order_no = ?",
-            [merchant_order_no]
-        )
-        row = cursor.fetchone()
-
-        if row:
-            if row['status'] == 'PAID':
-                print(f"[冪等] 訂單 {merchant_order_no} 已處理，跳過")
-                conn.rollback()
-                return
-            elif row['status'] == 'PROCESSING':
-                # 另一個執行緒正在處理
-                print(f"[冪等] 訂單 {merchant_order_no} 正在處理中")
-                conn.rollback()
-                return
-
-        # 標記為處理中
-        cursor.execute(
-            "INSERT OR IGNORE INTO orders (merchant_order_no, status) VALUES (?, 'PROCESSING')",
-            [merchant_order_no]
-        )
-        cursor.execute(
-            "UPDATE orders SET status='PAID', trade_no=? WHERE merchant_order_no=?",
-            [data.get('TradeNo', ''), merchant_order_no]
-        )
-        conn.commit()
-        print(f"[成功] 訂單 {merchant_order_no} 已更新為 PAID")
-
-    except Exception as e:
+        if order_status == "2" and parsed.get("Status") == "SUCCESS":
+            cur.execute(
+                "UPDATE orders SET status = 'PAID', trade_no = ? WHERE merchant_order_no = ?",
+                [trade_no, order_no],
+            )
+            conn.commit()
+        else:
+            conn.rollback()
+    except Exception:
         conn.rollback()
-        print(f"[錯誤] {e}")
+        raise
     finally:
         conn.close()
 ```
 
-#### MySQL / PostgreSQL（推薦用於生產環境）
+---
+
+## 四、MySQL / PostgreSQL 生產環境建議
 
 ```sql
--- 訂單表
 CREATE TABLE orders (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
     merchant_order_no VARCHAR(40) UNIQUE NOT NULL,
-    status ENUM('PENDING','PROCESSING','PAID','FAILED') DEFAULT 'PENDING',
+    ptoken VARCHAR(64),
     trade_no VARCHAR(30),
-    amt INT,
+    status ENUM('PENDING','PROCESSING','PAID','REFUNDED','FAILED') DEFAULT 'PENDING',
+    amt INT NOT NULL,
     paid_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 ```
 
-```python
-# MySQL + aiomysql（asyncio 版本）
-async def process_payment_safe(merchant_order_no: str, data: dict, pool):
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cursor:
-            try:
-                # SELECT ... FOR UPDATE = 鎖定該列，防止 race condition
-                await cursor.execute(
-                    "SELECT status FROM orders WHERE merchant_order_no = %s FOR UPDATE",
-                    [merchant_order_no]
-                )
-                row = await cursor.fetchone()
-
-                if row and row[0] == 'PAID':
-                    return  # 已處理
-
-                if row and row[0] == 'PROCESSING':
-                    return  # 另一個執行緒正在處理
-
-                # 更新狀態
-                await cursor.execute(
-                    "UPDATE orders SET status='PAID', trade_no=%s WHERE merchant_order_no=%s",
-                    [data.get('TradeNo', ''), merchant_order_no]
-                )
-                await conn.commit()
-
-            except Exception as e:
-                await conn.rollback()
-                print(f"[錯誤] {e}")
-```
+在交易中使用 `SELECT status FROM orders WHERE merchant_order_no = %s FOR UPDATE` 鎖定該筆訂單列：若已是 `PAID` 直接 `COMMIT/RETURN`，否則更新為 `PAID` 並寫入 `trade_no`。
 
 ---
 
-## 狀態機
+## 五、上線前檢核清單
 
-```
-┌──────────┐  POST notify   ┌─────────────┐  更新成功   ┌───────┐
-│  收到    │ ──────────────→│  PROCESSING │ ──────────→│ PAID  │
-│  webhook │                │  (鎖定中)    │            │ (完成) │
-└──────────┘                └─────────────┘             └───────┘
-                                   │
-                                   │ 已有 PROCESSING/PAID
-                                   ↓
-                              ┌──────────┐
-                              │  跳過    │
-                              └──────────┘
-```
-
----
-
-## 預期回應格式
-
-ezPay 的 NotifyURL **只接受純文字**回應，不是 JSON：
-
-| 回應 | 意義 |
-|------|------|
-| `SUCCESS` | 已收到，正常處理 |
-| `FAIL` | 處理失敗，ezPay 會重送 |
-
-```python
-# ✅ 正確
-return PlainTextResponse('SUCCESS')
-
-# ❌ 錯誤
-return {"status": "ok"}  # ezPay 不認這種格式
-return JSONResponse({"status": "SUCCESS"})  # ezPay 不認 JSON
-```
-
----
-
-## 驗證清單
-
-- [ ] NotifyURL 收到 POST 後馬上回 `SUCCESS`（先回應再處理）
-- [ ] 使用 `SELECT ... FOR UPDATE` 或 `BEGIN IMMEDIATE` 防止 race condition
-- [ ] 檢查 `status == 'PAID'` 才跳過，避免重複處理
-- [ ] 預期失敗時（Status != SUCCESS）也要回 `SUCCESS`（否則 ezPay 會一直重送）
-- [ ] 所有例外都 rollback 並記錄 log
-- [ ] 定期檢查 `orders` 表中 `status == 'PROCESSING'` 超過 N 分鐘的記錄（可能是處理到一半掛掉的）
+- [ ] `NotifyURL` 為公開可存取之 **HTTPS** 網址（不可為 `localhost` 或內網 IP）
+- [ ] 新版 TWQR / MPG 使用 `form-urlencoded` 解析；跨境實體 O2O 使用 **`application/json`** 解析
+- [ ] 先驗 `HashData` / `TradeSha`（使用 `hmac.compare_digest` / `crypto.timingSafeEqual`）再解密
+- [ ] 使用 `SELECT ... FOR UPDATE` 或 `BEGIN IMMEDIATE` 防止併發重送 race condition
+- [ ] `ReturnURL`（前景轉導 `STWQRReturn`）僅作畫面顯示，**絕不**單獨作為入帳依據
