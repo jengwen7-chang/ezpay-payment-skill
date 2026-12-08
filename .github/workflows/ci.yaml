@@ -10,10 +10,10 @@ jobs:
   encrypt-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -27,12 +27,20 @@ jobs:
           from Crypto.Cipher import AES
           from Crypto.Util.Padding import pad
 
-          HASH_KEY = '529D00B2F60F4A829CB扣款機制NotifyURL'
-          HASH_IV  = 'vZ6R0l5GqYfi5K8x'
-          plaintext = 'TimeStamp=1700000000&MerchantID=MS3238228&Version=1.0&MerchantOrderNo=TEST001&Amt=1000&ItemDesc=test'
+          # Public dummy key/IV from ezPay API samples (MPG 1.0.2 and cross-border docs).
+          # AES-256 needs exactly 32 key bytes. The old value appended CJK text
+          # ("扣款機制NotifyURL") and encoded to 40 bytes, so AES.new() raised
+          # ValueError and the later Python/Node test-vector steps never ran.
+          HASH_KEY = '12345678901234567890123456789012'
+          HASH_IV  = '1234567890123456'
+          plaintext = 'MerchantID=PG300000000055&TimeStamp=1489630207&Version=1.0&MerchantOrderNo=S_1489630207&Amt=30&ItemDesc=UnitTest'
+          expected_aes = '89931dedfbc62460c637791dde28cfa465d13c5141dca0e7c5ab75bc66c9d459b6eeb4f071afed1bb41cfc9b25613ae39724e6e3fe7d9223a181c29e580257802b815cc09263032d2c804446542a0915d0abc05f9d63072d4397b6e6a81cbd2bd3ac04965755d85c7038a3c1838d031a20bd98173b6e57949a48003dffa5521a'
+          expected_sha = '7475B6C4F393FEE6A684552E6A39F2C6406A43710DEB1DCA9B1BFD6DAD3FEF1A'
 
           key_bytes = HASH_KEY.encode('utf-8')
           iv_bytes = HASH_IV.encode('utf-8')
+          assert len(key_bytes) == 32, f'AES-256 HashKey must be 32 bytes, got {len(key_bytes)}'
+          assert len(iv_bytes) == 16, f'HashIV must be 16 bytes, got {len(iv_bytes)}'
           padded = pad(plaintext.encode('utf-8'), 32, style='pkcs7')
           cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
           encrypted = cipher.encrypt(padded).hex()
@@ -42,8 +50,8 @@ jobs:
 
           print(f'AES hex: {encrypted[:32]}...')
           print(f'SHA256:  {sha_result}')
-          assert len(encrypted) > 0, 'AES output is empty'
-          assert len(sha_result) == 64, 'SHA256 output is not 64 chars'
+          assert encrypted == expected_aes, 'AES hex mismatch vs official MPG sample'
+          assert sha_result == expected_sha, 'SHA256 mismatch vs official MPG sample'
           print('Python encryption test passed')
           PYEOF
 
@@ -51,7 +59,7 @@ jobs:
         run: python3 test-vectors/verify.py
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
 
@@ -61,7 +69,7 @@ jobs:
   lint-docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check required files exist
         run: |
@@ -86,10 +94,10 @@ jobs:
   webhook-idempotency-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
